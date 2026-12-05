@@ -1,0 +1,689 @@
+---
+title: "Background Random Forest Model"
+output: pdf_document
+date: "2026-11-16"
+---
+
+
+
+
+```{r, message=FALSE, warning=FALSE}
+# If needed, install packages:
+# install.packages(c("tidyverse", "tidymodels", "ranger", "xgboost","readxl", "lubridate))
+
+library(tidyverse)
+library(tidymodels)
+library(ranger)
+library(xgboost)
+library(readxl)
+library(lubridate)
+library(dplyr)
+library(data.table)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(treeshap)
+library(shapviz)
+library(kernelshap)
+
+
+tidymodels_prefer()
+theme_set(theme_minimal(base_size = 12))
+
+set.seed(42)
+```
+
+## 1. Load The Data
+
+```{r load-data, warning=FALSE}
+wind <- read_excel("C:/Users/ninja/OneDrive/Desktop/Background noise project/RAW DATA ML PROJECT/wind_data.xlsx")
+precip <- read_excel("C:/Users/ninja/OneDrive/Desktop/Background noise project/RAW DATA ML PROJECT/precipation data.xlsx")
+tide <- read_excel ("C:/Users/ninja/OneDrive/Desktop/Background noise project/RAW DATA ML PROJECT/tide_data.xlsx")
+SPL <- read_excel (file.choose())
+```
+
+## 2. Combine and clean data  Data
+
+```{r}
+tide <- tide[, -c(3,4)]
+tide <- tide %>%
+  mutate(
+    Time_clean = format(as.POSIXct(`Time (GMT)`,
+                                   format = "%Y-%m-%d %H:%M:%S",
+                                   tz = "GMT"), "%H:%M:%S"),
+    DateTime_GMT = as.POSIXct(
+      paste(Date, Time_clean),
+      format = "%Y-%m-%d %H:%M:%S",
+      tz = "GMT"
+    ),
+    datetime = with_tz(DateTime_GMT, "America/New_York")
+  )
+tide <- tide[, -c(1,2,4,5)]
+
+tide_dt <- as.data.table(tide)
+```
+
+```{r}
+wind <- wind %>%
+  mutate(
+    datetime = make_datetime(
+      year = YY,
+      month = MM,
+      day = DD,
+      hour = hh,
+      min = mm,
+      tz = "UTC"
+    )
+  )
+wind <- wind[, -c(1:5)]
+
+wind <- wind %>%
+  filter(lubridate::minute(datetime) %in% c(0, 30))
+
+wind <- wind %>%
+  filter(
+    datetime >= as.POSIXct("2024-01-30 12:00:00", tz = "America/New_York") &
+    datetime <= as.POSIXct("2024-06-28 04:02:00", tz = "America/New_York")
+  )
+
+wind_dt <- as.data.table(wind)
+```
+
+```{r}
+precip <- precip %>%
+  mutate(
+    time = substr(as.character(time), 1, 16)
+  )
+
+precip <- precip %>%
+  mutate(
+    datetime = as.POSIXct(time, format = "%Y-%m-%d %H:%M",
+                      tz = "America/New_York")
+  )
+
+precip <- precip[, -c(1)]
+
+precip <- precip %>%
+  filter(lubridate::minute(datetime) %in% c(0, 30))
+
+precip <- precip %>%
+  filter(
+    datetime >= as.POSIXct("2024-01-30 12:00:00", tz = "America/New_York") &
+    datetime <= as.POSIXct("2024-06-28 04:02:00", tz = "America/New_York")
+  )
+
+precip_dt <- as.data.table(precip)
+```
+
+```{r}
+SPL_dt <- as.data.table(SPL)
+
+setkey(SPL_dt, datetime)
+setkey(precip_dt, datetime)
+setkey(wind_dt, datetime)
+
+all_data <- SPL_dt[
+  precip_dt,
+  on = "datetime",
+  roll = "nearest"
+]
+all_data <- wind_dt[
+  all_data,
+  on = "datetime",
+  roll = "nearest"
+]
+```
+
+```{r}
+tide_times <- seq(
+  from = min(tide$datetime, na.rm = TRUE),
+  to = max(tide$datetime, na.rm = TRUE),
+  by = "30 min"
+)
+
+tide_30min <- data.frame(
+  datetime = tide_times,
+  tide = approx(
+    x = as.numeric(tide$datetime),
+    y = tide$`Verified (m)`,
+    xout = as.numeric(tide_times),
+    method = "linear"
+  )$y
+)
+
+all_data <- all_data %>%
+  left_join(tide_30min, by = "datetime")
+
+
+names(all_data)[names(all_data) == "value"] <- "rainfall"
+
+sum(is.na(all_data))
+```
+
+## 3. Check for colinearity 
+
+```{r}
+correlation_plot <- function(M, title, lower_only = FALSE) {
+  labels <- colnames(M)
+  tab <- as.data.frame(as.table(M), stringsAsFactors = FALSE)
+  names(tab) <- c("row", "column", "value")
+  tab$i <- match(tab$row, labels)
+  tab$j <- match(tab$column, labels)
+  if (lower_only) tab <- tab[tab$i >= tab$j, ]
+  tab$row <- factor(tab$row, levels = rev(labels))
+  tab$column <- factor(tab$column, levels = labels)
+  ggplot(tab, aes(column, row, fill = value)) +
+    geom_tile(color = "white", linewidth = 0.6) +
+    geom_text(aes(label = sprintf("%.2f", value),
+                  color = abs(value) > 0.60), size = 3.7) +
+    scale_color_manual(values = c("FALSE" = "#333333", "TRUE" = "white"),
+                       guide = "none") +
+    scale_fill_gradient2(low = "#27658C", mid = "white", high = "#B13C49",
+                         midpoint = 0, limits = c(-1, 1), name = "Correlation") +
+    coord_fixed() +
+    labs(title = title, x = NULL, y = NULL) +
+    theme(panel.grid = element_blank(),
+          axis.text.x = element_text(angle = 45, hjust = 1))
+
+}
+numeric_data <- all_data %>% select(where(is.numeric))
+corr <- cor(numeric_data)
+correlation_plot(corr, "Correlations Among Environemental Parameters", lower_only = TRUE)
+
+```
+
+## 4. Sine and Cosine the data
+
+```{r}
+all_data <- all_data %>%
+  mutate(
+    hour_decimal = lubridate::hour(datetime) +
+                   lubridate::minute(datetime) / 60,
+
+    sin_daily = sin(2 * pi * hour_decimal / 24),
+    cos_daily = cos(2 * pi * hour_decimal / 24)
+  )
+
+all_data <- all_data %>%
+  mutate(
+    day_year = lubridate::yday(datetime),
+
+    sin_annual = sin(2 * pi * day_year / 365.25),
+    cos_annual = cos(2 * pi * day_year / 365.25)
+  )
+
+all_data <- all_data %>%
+  mutate(
+    day_year = lubridate::yday(datetime),
+
+    sin_annual = sin(2 * pi * day_year / 365.25),
+    cos_annual = cos(2 * pi * day_year / 365.25)
+  )
+
+all_data$wind_sin <- sin(all_data$WDIR * pi / 180)
+all_data$wind_cos <- cos(all_data$WDIR * pi / 180)
+
+
+```
+
+
+## 5. Cross Validation folds
+
+```{r proper-data}
+
+all_data2 <- all_data %>%
+  mutate(week = lubridate::isoweek(datetime))
+
+week_blocks <- all_data2 %>%
+  distinct(week) %>%
+  arrange(week) %>%
+  mutate(time_block = ntile(row_number(), 10))
+
+all_data2 <- all_data2 %>%
+  select(-any_of("time_block")) %>%
+  left_join(week_blocks, by = "week")
+
+fold_list <- lapply(1:10, function(i) {
+
+  assessment_indices <- which(all_data2$time_block == i)
+  analysis_indices <- which(all_data2$time_block != i)
+
+  rsample::make_splits(
+    list(
+      analysis = analysis_indices,
+      assessment = assessment_indices
+    ),
+    data = all_data2
+  )
+})
+
+temporal_folds <- rsample::manual_rset(
+  splits = fold_list,
+  ids = paste0("Time_", 1:10)
+)
+
+```
+
+## 6. Create The Recipe
+
+```{r recipe}
+SPL_recipe <- recipe(noise_db ~ ., data = all_data2) %>%
+  step_rm(datetime,week,hour_decimal,time_block,WDIR,day_year)
+
+SPL_recipe
+```
+
+## 7. Making Baseline Model
+
+```{r}
+base_model <- linear_reg() %>%
+  set_engine("lm") %>%
+  set_mode("regression")
+
+base_workflow <- workflow() %>%
+  add_recipe(SPL_recipe) %>%
+  add_model(base_model)
+```
+
+```{r}
+cv_results <- fit_resamples(
+  base_workflow,
+  resamples = temporal_folds,
+  metrics = metric_set(rmse, mae, rsq)
+)
+
+cv_results <- fit_resamples(
+  base_workflow,
+  resamples = temporal_folds,
+  metrics = metric_set(rmse, mae, rsq)
+)
+
+collect_metrics(cv_results)
+```
+
+```{r}
+lm_fit <- fit(base_workflow, data = all_data2)
+lm_engine <- extract_fit_engine(lm_fit)
+lm_coefficients <- broom::tidy(lm_engine)
+lm_coefficients
+```
+
+## 8. Make the Random Forest
+
+```{r model-specs}
+rf_spec <- rand_forest(
+  trees = tune(),
+  mtry = tune(),
+  min_n = tune()
+) %>%
+  set_mode("regression") %>%
+  set_engine("ranger", importance = "impurity")
+
+
+```
+
+## 8. Create The Workflow
+
+```{r workflow}
+
+SPL_workflow <- workflow() %>%
+  add_recipe(SPL_recipe) %>%
+  add_model(rf_spec)
+
+SPL_workflow
+```
+
+## 9. Create A Small Tuning Grid
+
+```{r tuning-grid}
+tune_grid_values <- grid_regular(
+  trees(range = c(100,500)),
+  mtry(range = c(5,15)),
+  min_n(range = c(2,10)),
+  levels = 3
+)
+
+tune_grid_values
+```
+
+## 10. Tune With Cross-Validation
+
+```{r tune-model, message=FALSE, warning=FALSE}
+regression_metrics <- metric_set(rmse, mae, rsq)
+
+cv_results <- tune_grid(
+  SPL_workflow,
+  resamples = temporal_folds,
+  grid = tune_grid_values,
+  metrics = regression_metrics,
+  control = control_grid(save_pred = TRUE)
+)
+
+collect_metrics(cv_results)
+```
+
+## 11. Select The Best Model
+
+```{r select-best}
+best_params <- select_best(cv_results, metric = "rsq")
+
+collect_metrics(cv_results) %>%
+  filter(.config == best_params$.config)
+```
+
+```{r finalize-workflow}
+final_rf_workflow <- finalize_workflow(
+  SPL_workflow,
+  best_params
+)
+
+final_rf_fit <- fit(
+  final_rf_workflow,
+  data = all_data2
+)
+```
+
+## 12. Create SHAP Values
+
+```{r}
+X <- all_data2 %>%
+  select(-noise_db)
+
+excluded_variables <- c(
+  "datetime",
+  "week",
+  "hour_decimal",
+  "time_block",
+  "WDIR",
+  "day_year",
+  "daily_time"
+)
+
+explain_rows <- all_data2 %>%
+  slice_sample(n = min(500, nrow(all_data2)))
+X_explain_datetime <- explain_rows$datetime
+X_explain <- explain_rows %>%
+  select(-noise_db, -any_of(excluded_variables))
+background_rows <- all_data2 %>%
+  slice_sample(n = min(200, nrow(all_data2)))
+X_background <- background_rows %>%
+  select(-noise_db, -any_of(excluded_variables))
+removed_template <- all_data2 %>%
+  slice(1) %>%
+  select(any_of(excluded_variables))
+
+```
+
+```{r}
+pred_wrapper <- function(object, newdata) {
+
+  removed_columns <- removed_template[
+    rep(1, nrow(newdata)),
+    ,
+    drop = FALSE
+  ]
+
+  prediction_data <- bind_cols(
+    newdata,
+    removed_columns
+  )
+
+  predictions <- predict(
+    object,
+    new_data = prediction_data
+  )
+
+  predictions$.pred
+}
+```
+
+```{r}
+shap_values <- kernelshap(
+  object = final_rf_fit,
+  X = X_explain,
+  bg_X = X_background,
+  pred_fun = pred_wrapper
+)
+
+# Convert to shapviz
+shap_object <- shapviz(
+  shap_values,
+  X = X_explain
+)
+```
+
+```{r}
+S <- as.matrix(shap_values$S)
+X_shap <- as.data.frame(shap_values$X)
+
+clock_hour <- (
+  atan2(
+    X_shap$sin_daily,
+    X_shap$cos_daily
+  ) * 24 / (2 * pi)
+) %% 24
+
+clock_time <- sprintf(
+  "%02d:%02d",
+  floor(clock_hour),
+  round((clock_hour %% 1) * 60)
+)
+
+day_of_year <- (
+  atan2(
+    X_shap$sin_annual,
+    X_shap$cos_annual
+  ) * 365.25 / (2 * pi)
+) %% 365.25
+
+time_shap <- S[, "sin_daily"] +
+             S[, "cos_daily"]
+
+S_new <- S[
+  ,
+  !colnames(S) %in% c("sin_daily", "cos_daily"),
+  drop = FALSE
+]
+
+S_new <- cbind(
+  S_new,
+  daily_time = time_shap
+)
+
+X_new <- X_shap[
+  ,
+  !names(X_shap) %in% c("sin_daily", "cos_daily"),
+  drop = FALSE
+]
+
+X_new$daily_time <- clock_hour
+
+X_new <- as.data.frame(X_new)
+S_new <- as.matrix(S_new)
+
+stopifnot(nrow(X_new) == nrow(S_new))
+
+common_columns <- intersect(
+  colnames(S_new),
+  names(X_new)
+)
+
+S_new <- S_new[, common_columns, drop = FALSE]
+X_new <- X_new[, common_columns, drop = FALSE]
+
+shap_object_combined <- shapviz::shapviz(
+  object = S_new,
+  X = X_new
+)
+
+```
+
+```{r}
+S <- as.matrix(shap_values$S)
+time_shap <- rowSums(
+  S[, c(
+    "sin_daily",
+    "cos_daily",
+    "sin_annual",
+    "cos_annual"
+  ), drop = FALSE]
+)
+time_plot_data <- tibble(
+  datetime = X_explain_datetime,
+  hour = lubridate::hour(X_explain_datetime) +
+    lubridate::minute(X_explain_datetime) / 60,
+  SHAP_value = time_shap
+)
+time_shap_plot <- ggplot(
+  time_plot_data,
+  aes(
+    x = datetime,
+    y = SHAP_value,
+    colour = hour
+  )
+) +
+  geom_point(alpha = 0.75, size = 2) +
+  scale_colour_viridis_c(
+    name = "Time of day",
+    option = "C"
+  ) +
+  labs(
+    title = "SHAP Contributions of Daily and Annual Time Patterns",
+    x = "Date and Time",
+    y = "SHAP value"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+time_shap_plot
+ggsave(
+  filename = "350_400_SHAP_Time_Patterns.png",
+  plot = time_shap_plot,
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+```
+
+```{r}
+shap_importance_plot <- shapviz::sv_importance(
+  shap_object_combined,
+  kind = "bar"
+)
+shap_importance_plot
+ggsave(
+  filename = "350_400_SHAP_Importance_Bar.png",
+  plot = shap_importance_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+```
+
+```{r}
+shap_bee_plot <- shapviz::sv_importance(
+  shap_object_combined,
+  kind = "bee"
+)
+shap_bee_plot
+ggsave(
+  filename = "350_400_SHAP_Importance_Beeswarm.png",
+  plot = shap_bee_plot,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+```
+
+```{r}
+observation <- 1
+shapviz::sv_waterfall(
+  shap_object_combined,
+  row_id = observation,
+  max_display = 15
+)
+```
+
+## 13. Create Gradient Boosted Model
+
+```{r}
+gb_model <- boost_tree(
+  trees = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  loss_reduction = tune(),
+  min_n = tune(),
+  sample_size = tune()
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+```
+
+```{r}
+gb_workflow <- workflow() %>%
+  add_recipe(SPL_recipe) %>%
+  add_model(gb_model)
+```
+
+```{r}
+gb_grid <- grid_latin_hypercube(
+  trees(),
+  tree_depth(),
+  learn_rate(),
+  loss_reduction(),
+  min_n(),
+  sample_size = sample_prop(),
+  size = 30
+)
+gb_tuned <- tune_grid(
+  gb_workflow,
+  resamples = temporal_folds,
+  grid = gb_grid,
+  metrics = metric_set(rmse, mae, rsq),
+  control = control_grid(save_pred = TRUE)
+)
+
+best_params <- select_best(
+  gb_tuned,
+  metric = "rsq"
+)
+
+best_params
+
+```
+
+```{r}
+gb_final_metrics <- collect_metrics(gb_tuned) %>%
+  inner_join(
+    best_params,
+    by = names(best_params)
+  ) %>%
+  select(.metric, mean, std_err) %>%
+  pivot_wider(
+    names_from = .metric,
+    values_from = c(mean, std_err)
+  )
+
+gb_final_metrics
+```
+
+
+```{r}
+
+```
+
+```{r}
+windRose(
+  mydata = as.data.frame(all_data),
+  ws = "WSPD",
+  wd = "WDIR",
+  breaks = seq(0, 360, by = 30),
+  paddle = FALSE,
+  main = "Wind Direction Frequency",
+  key.header = "Wind Direction",
+  key.footer = "Frequency (%)"
+)
+```
+
+
